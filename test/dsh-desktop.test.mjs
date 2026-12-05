@@ -32,7 +32,9 @@ function fakeDsh(handlers) {
       const ok = version === 'v1' && signature === createHmac('sha256', SECRET).update(payload).digest('base64url');
       const rpcId = JSON.parse(body).rpcId;
       if (!ok) { res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { message: 'unauthenticated' } } })); return; }
-      const value2 = handlers[endpoint]?.(JSON.parse(body).payload.args);
+      let value2;
+      try { value2 = handlers[endpoint]?.(JSON.parse(body).payload.args); }
+      catch (error) { res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: false, error: { message: error.message } } })); return; }
       res.end(JSON.stringify({ type: 'server-response', rpcId, result: { ok: true, value: value2 ?? {} } }));
     });
   });
@@ -75,6 +77,33 @@ test('desktop API: pictures go into the prompt as DSH image parts', async () => 
   await desktop.prompt('session-x', '看这张', undefined, [{ mime: 'image/png', data: png }]);
   assert.deepEqual(prompts[0].content, [{ type: 'text', text: '看这张' },
     { type: 'image', mediaType: 'image/png', data: png.toString('base64') }]);
+  server.close();
+});
+
+test('desktop API: a prompt DSH refuses ends the turn instead of leaving it unknown', async () => {
+  const home = await fakeHome();
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({ models: [] }),
+    'session/state': () => ({ cursor: 1 }),
+    'session/prompt': () => { throw new Error('Model "group/deepseekv41flash" does not support image input.'); },
+  });
+  const desktop = await connectDshDesktop({ home, totalMs: 5000, discover: async () => [server.address().port] });
+  const { processExited } = await import('../dist/core/agent-session-runner.js');
+  const error = await desktop.prompt('session-x', '看这张', undefined, [{ mime: 'image/png', data: Buffer.from([1]) }]).then(() => undefined, value => value);
+  assert.match(error.message, /does not support image input/);
+  assert.equal(processExited(error), true);
+  server.close();
+});
+
+test('desktop API: running reports a session with a turn in progress or queued', async () => {
+  const home = await fakeHome();
+  const states = { idle: { running: false, active: false, queue: [] }, busy: { running: true }, queued: { running: false, queue: [{}] } };
+  const server = await fakeDsh({
+    'session/modelCatalog': () => ({ models: [] }),
+    'session/state': ({ request }) => states[request.sessionId],
+  });
+  const desktop = await connectDshDesktop({ home, discover: async () => [server.address().port] });
+  assert.deepEqual([await desktop.running('idle'), await desktop.running('busy'), await desktop.running('queued')], [false, true, true]);
   server.close();
 });
 

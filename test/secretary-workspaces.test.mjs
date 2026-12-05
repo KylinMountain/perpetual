@@ -30,8 +30,8 @@ async function setup(t,{legacySession=false}={}) {
   const calls=[],quotaChecks=[];
   let agent={kind:'codex',bin:'unused-real-agent'},registry=new WorkspaceRegistry(storage.db,'owner',{dataDirectory,now});
   let respond=async(_input,call)=>({text:'Saved secretary answer '+calls.length+'.',sessionId:call.nativeSessionId});
-  let quotaHook=async()=>{};
-  const config={workspace:legacyHome,now,agent:()=>agent,notify:async()=>{},
+  let quotaHook=async()=>{},running=async()=>undefined;
+  const config={workspace:legacyHome,now,agent:()=>agent,notify:async()=>{},sessionRunning:(...args)=>running(...args),
     checkQuota:async kind=>{quotaChecks.push(kind);await quotaHook(kind);},
     turn:async input=>{
       const nativeSessionId=input.sessionId ?? input.agent.kind+'-secretary-native-'+(calls.length+1);
@@ -49,7 +49,7 @@ async function setup(t,{legacySession=false}={}) {
   };
   const secretary=restart();
   return {root,dataDirectory,legacyHome,legacyMemory,storage,clock,governance,team,employeeId,calls,quotaChecks,secretary,restart,
-    get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;}};
+    get registry(){return registry;},setAgent:value=>{agent=value;},setResponder:value=>{respond=value;},setQuotaHook:value=>{quotaHook=value;},setRunning:value=>{running=value;}};
 }
 
 test('the tracked secretary preserves the legacy home and native conversation across messages and restart',async t=>{
@@ -166,6 +166,44 @@ test('an unknown secretary invocation keeps its actual native ID and blocks anot
   assert.match(restarted.messages(30,'unknown-next')[0].reply,/核对/);
   assert.equal(context.registry.sessions({employeeId}).length,1);
   assert.equal(context.registry.session(unknown.sessionRef).activeOperationId,'secretary-message:unknown-first');
+});
+
+test('the secretary settles an unknown turn itself: at once when its session is idle, never while it still runs',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setResponder(async()=>{throw new Error('desktop connection lost');});
+  secretary.say('The result of this turn is lost.','lost-turn');assert.equal(await secretary.answerNext(),true);
+  const [stuck]=context.registry.sessions({employeeId});assert.equal(stuck.state,'unknown');
+  context.setResponder(async(_input,call)=>({text:'Back again.',sessionId:call.nativeSessionId}));
+
+  const asked=[];
+  context.setRunning(async(backend,nativeSessionId)=>{asked.push([backend,nativeSessionId]);return true;});
+  context.clock.value+=60*60_000;
+  secretary.say('Still running?','while-running');assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(30,'while-running')[0].reply,/核对/,'a session that still runs is never settled, however old');
+  assert.deepEqual(asked[0],['codex',context.calls[0].nativeSessionId]);
+
+  context.setRunning(async()=>false);
+  secretary.say('Are you back?','after-idle');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'after-idle')[0].state,'answered');
+  const settled=context.registry.session(stuck.sessionRef);
+  assert.equal(settled.uses[0].receipt.outcome,'failed');assert.equal(settled.uses[0].receipt.evidence.processStopped,true);
+  assert.match(settled.uses[0].receipt.evidence.text,/秘书自动核对/);
+  assert.equal(context.calls.at(-1).sessionId,null,'the settled native session is not resumed');
+});
+
+test('an unknown turn whose backend cannot be asked is settled once it is older than any turn may run',async t=>{
+  const context=await setup(t),{secretary,employeeId}=context;
+  context.setResponder(async()=>{throw new Error('desktop connection lost');});
+  secretary.say('Lost.','lost-cli');assert.equal(await secretary.answerNext(),true);
+  context.setResponder(async(_input,call)=>({text:'Recovered.',sessionId:call.nativeSessionId}));
+  context.clock.value+=9*60_000;
+  secretary.say('Too soon.','too-soon');assert.equal(await secretary.answerNext(),true);
+  assert.match(secretary.messages(30,'too-soon')[0].reply,/核对/);
+  context.clock.value+=60_000;
+  secretary.say('Now?','after-limit');assert.equal(await secretary.answerNext(),true);
+  assert.equal(secretary.messages(30,'after-limit')[0].state,'answered');
+  assert.match(context.registry.sessions({employeeId}).find(item=>item.uses.some(use=>use.operationId==='secretary-message:lost-cli'))
+    .uses[0].receipt.evidence.text,/超过 10 分钟/);
 });
 
 test('a finished turn without a reply fails that message only and the next message starts a fresh native session',async t=>{

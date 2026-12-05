@@ -40,6 +40,8 @@ export type DshDesktop = {
   // Queue one prompt on an existing session and return the assistant's final text, as the CLI's `final.text`.
   // Images ride in the first prompt as DSH image parts, so an image-capable model sees them directly.
   prompt(sessionId: string, text: string, signal?: AbortSignal, images?: readonly PromptImage[]): Promise<PromptText | PromptNoReply | undefined>;
+  // Whether the session is still working on a turn or has turns queued.
+  running(sessionId: string): Promise<boolean>;
 };
 
 // Every LISTEN socket whose owning process command mentions DeepSeek; the desktop app's API port is among them.
@@ -78,6 +80,18 @@ function cookie(authority: string, secret: Buffer): string {
 }
 
 // One unary `/api/<endpoint>` call. Methods with a single `request` argument pass it; no-arg methods pass `{}`.
+/** DSH answered and refused the request, as opposed to a request whose fate is not known. */
+class DshRejection extends Error {}
+
+/**
+ * A refused prompt never started a turn, so the turn's end is known. Marked the way a finished CLI turn is, so the
+ * caller records a failed turn instead of an unknown one that would block every later turn of the session.
+ */
+const refusedTurnEnded = (error: unknown) => {
+  if (error instanceof DshRejection) Object.defineProperty(error, 'processExited', { value: true, enumerable: false });
+  return error;
+};
+
 async function unary(port: number, secret: Buffer, endpoint: string, request?: unknown, signal?: AbortSignal): Promise<unknown> {
   const authority = `127.0.0.1:${port}`;
   const response = await fetch(`http://${authority}/api/${endpoint}`, {
@@ -87,7 +101,7 @@ async function unary(port: number, secret: Buffer, endpoint: string, request?: u
       payload: { args: request === undefined ? {} : { request } } }),
   });
   const envelope = await response.json() as { result?: { ok?: boolean; value?: unknown; error?: { message?: string } } };
-  if (envelope.result?.ok !== true) throw new Error(`dsh ${endpoint}: ${envelope.result?.error?.message ?? response.status}`);
+  if (envelope.result?.ok !== true) throw new DshRejection(`dsh ${endpoint}: ${envelope.result?.error?.message ?? response.status}`);
   return envelope.result.value;
 }
 
@@ -139,12 +153,17 @@ export async function connectDshDesktop(
       const value = await call('session/create', target) as { sessionId: string };
       return value.sessionId;
     },
+    async running(sessionId) {
+      const state = await call('session/state', { sessionId }) as { running?: boolean; active?: boolean; queue?: unknown[] };
+      return state.running === true || state.active === true || (state.queue?.length ?? 0) > 0;
+    },
     async prompt(sessionId, text, signal, images = []) {
       const submit = async (content: string, attached: readonly PromptImage[] = []) => {
-        const before = await call('session/state', { sessionId }, signal) as { cursor: number };
+        const before = await call('session/state', { sessionId }, signal).catch(error => { throw refusedTurnEnded(error); }) as { cursor: number };
         await call('session/prompt', { requestId: randomUUID(), sessionId, mode: 'queue',
           content: [{ type: 'text', text: content },
-            ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal);
+            ...attached.map(image => ({ type: 'image', mediaType: image.mime, data: Buffer.from(image.data).toString('base64') }))] }, signal)
+          .catch(error => { throw refusedTurnEnded(error); });
         return before.cursor;
       };
       let cursor = await submit(text, images), askedAgain = false, interruptions = 0;

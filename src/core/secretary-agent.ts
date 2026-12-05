@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { connectDshDesktop } from './dsh-desktop.js';
 import { runAgentSession, nativeSessionCapabilities, processExited, type AgentSessionTurn, type NativeSessionReceipt } from './agent-session-runner.js';
 import type { WorkspaceRegistry, SessionReceipt } from './workspace-registry.js';
 import type { Governance } from './governance.js';
@@ -40,6 +41,8 @@ export type SecretaryAgentConfig = {
   workspace: string;
   discover?: () => Promise<DiscoveredWorkspace[]>;
   turn?: SecretaryTurn;
+  /** Whether a native session is still running a turn; undefined when its backend cannot say. Test seam. */
+  sessionRunning?: (backend: string, nativeSessionId: string) => Promise<boolean | undefined>;
   notify?: Notify;
   notificationsEnabled?: () => boolean;
   now?: () => number;
@@ -106,6 +109,13 @@ function toolIntent(args: string[]) {
 const dayMs = 86_400_000;
 const briefWindowMs = 12 * 3_600_000;
 const turnTimeoutMs = 8 * 60_000;
+// Longer than any secretary turn may run, so a turn still unaccounted for after this has certainly stopped.
+const stuckTurnMs = 10 * 60_000;
+const dshSessionRunning = async (backend: string, nativeSessionId: string) => {
+  if (backend !== 'dsh') return undefined;
+  const desktop = await connectDshDesktop({}).catch(() => undefined);
+  return desktop?.running(nativeSessionId).catch(() => undefined);
+};
 const discoveryFreshMs = 5 * 60_000;
 // A proposal is confirmed against the state it was made in, so it does not stay open for long.
 const proposalTtlMs = dayMs;
@@ -613,6 +623,31 @@ export class SecretaryAgent {
     }
   }
 
+  /**
+   * Records an earlier secretary turn as stopped when its end was never recorded: at once when the backend says the
+   * session is idle, otherwise once the turn is older than any turn may run. Returns whether anything was settled.
+   */
+  private async settleStuckTurns(registry:WorkspaceRegistry,employeeId:string) {
+    let settled=false;
+    for (const session of registry.sessions().filter(item=>item.scopeKind==='owner' && item.taskRef==='secretary:'+employeeId)) {
+      for (const use of session.uses.filter(item=>item.state==='unknown' || item.state==='launching')) {
+        const running=session.nativeSessionId
+          ? await (this.config.sessionRunning ?? dshSessionRunning)(session.backend,session.nativeSessionId).catch(()=>undefined) : undefined;
+        if (running===true) continue;
+        const idle=running===false && use.state==='unknown';
+        const old=this.now()-(use.finishedAt ?? use.launchedAt ?? use.createdAt)>=stuckTurnMs;
+        if (!idle && !old) continue;
+        const result=registry.reconcileSession(session.sessionRef,{operationId:use.operationId,processStopped:true,
+          evidence:idle?`秘书自动核对：${session.backend} 会话已空闲，这一轮没有在运行。`:'秘书自动核对：这一轮超过 10 分钟没有结果，按已停止处理。'});
+        if (result.status!=='recorded') { console.error(`[secretary] could not settle ${use.operationId}: ${result.reason}`); continue; }
+        // Like a failed turn, the session is not resumed; the next turn starts fresh.
+        registry.retireSession(session.sessionRef,'turn_failed');
+        settled=true;
+      }
+    }
+    return settled;
+  }
+
   private async trackedAgentTurn(agent:TopicAgent,prompt:string,operationId:string,signal?:AbortSignal):Promise<string|undefined> {
     const registry=this.config.workspaces!;
     const savedAnswer=(receipt:SessionReceipt) => {
@@ -653,6 +688,8 @@ export class SecretaryAgent {
         contextDigest:presentationDigest(guard),contextSnapshot:guard})};
     };
     let {result:prepared}=freeze();
+    // An earlier turn whose end was never recorded would hold every later turn; settle it here instead of asking him.
+    if (prepared.status==='waiting' && await this.settleStuckTurns(registry,assigned.employeeId)) ({result:prepared}=freeze());
     if (prepared.status==='waiting' || prepared.status==='denied') throw new Error('秘书会话需要核对：'+prepared.reason);
     if (prepared.status==='replayed') return savedAnswer(prepared.receipt);
     // A caller abandons this operation after a non-busy failure, so an intent that never launched is withdrawn;
